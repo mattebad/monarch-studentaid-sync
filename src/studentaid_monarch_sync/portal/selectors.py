@@ -38,6 +38,9 @@ class PortalSelectors:
     federal_disclaimer_accept_selector: str = (
         'button#accept-disclaimer, button[data-cy="accept-disclaimer"], button#Accept'
     )
+    # CRI (Nov 2026, v2026.11.24-v3): a "Before You Can Continue" Terms of Use dialog covers /welcome and its
+    # backdrop swallows the "Log In" click. Must be accepted before the Log In -> /account/agreements flow.
+    terms_of_use_accept_selector: str = 'button[data-cy="terms-of-use-accept-button"]'
 
     # MFA
     mfa_email_option_text: str = "Email"
