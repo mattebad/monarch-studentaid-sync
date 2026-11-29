@@ -53,7 +53,9 @@ def _page(p, pages: dict[str, str]):
     return browser, page
 
 
-def test_terms_of_use_dialog_then_agreements_reaches_username_form(tmp_path):
+def test_terms_of_use_dialog_then_agreements_reaches_username_form(tmp_path, monkeypatch):
+    # Cookie-banner polling (3 s per call) is irrelevant to this flow; skip it to keep the test fast.
+    monkeypatch.setattr(ServicerPortalClient, "_dismiss_cookie_banner", lambda *a, **k: None)
     sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
     with sync_playwright() as p:
         browser, page = _page(p, {"/welcome": WELCOME, "/account/agreements": AGREEMENTS, "/login": LOGIN})
@@ -69,10 +71,20 @@ def test_terms_of_use_dialog_then_agreements_reaches_username_form(tmp_path):
         browser.close()
 
 
-def test_accept_terms_of_use_noop_when_absent():
+def test_visible_form_is_returned_even_when_deadline_has_passed(tmp_path, monkeypatch):
     sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
+    import time as real_time
+    from types import SimpleNamespace
+
+    from studentaid_monarch_sync.portal import client as client_mod
+
+    # Every clock read jumps 1000 s, so the 120 s deadline is already blown on the first check.
+    ticks = iter(range(0, 10**9, 1000))
+    fake_time = SimpleNamespace(time=lambda: float(next(ticks)), sleep=real_time.sleep, monotonic=real_time.monotonic)
+    monkeypatch.setattr(client_mod, "time", fake_time)
+
     with sync_playwright() as p:
         browser, page = _page(p, {})
-        page.set_content("<html><body><p>nothing</p></body></html>")
-        assert _client()._accept_terms_of_use(page) is False
+        page.set_content(LOGIN)
+        assert _client()._ensure_login_form_visible(page, debug_dir=str(tmp_path)) is not None
         browser.close()

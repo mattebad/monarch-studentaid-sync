@@ -1102,8 +1102,6 @@ class ServicerPortalClient:
         click_timeout_ms = 5_000
         # Try a few times: click sign-in entry, then re-check for form.
         for i in range(8):
-            if time.time() > deadline:
-                break
             # If the app finishes routing to an authenticated dashboard while we're hunting for the login form,
             # bail out and let the caller treat this as "already logged in".
             if self._looks_logged_in(page):
@@ -1112,6 +1110,10 @@ class ServicerPortalClient:
             frame = self._find_frame_with_selector(page, self.selectors.username_input, require_visible=True)
             if frame:
                 return frame
+
+            # Checked after the form lookups so a form that is already visible is never skipped by the deadline.
+            if time.time() > deadline:
+                break
 
             # Ensure consent UI isn't intercepting clicks.
             self._dismiss_cookie_banner(page, timeout_ms=3_000)
@@ -1134,7 +1136,7 @@ class ServicerPortalClient:
                 )
                 accept = page.locator(self.selectors.federal_disclaimer_accept_selector)
                 if looks_like_disclaimer and accept.count() > 0 and accept.first.is_visible():
-                    accept.first.click(timeout=click_timeout_ms)
+                    accept.first.click(timeout=click_timeout_ms, no_wait_after=True)
                     self._wait_for_settle(page, timeout_ms=20_000)
                     self._step(page, debug_dir=debug_dir, name="after_accept_disclaimer")
                     self._save_debug(page, debug_dir=debug_dir, name_prefix=f"login_entry_{i}_after_disclaimer")
@@ -1159,7 +1161,7 @@ class ServicerPortalClient:
                 try:
                     cand = page.get_by_text(t, exact=False)
                     if cand.count() > 0:
-                        cand.first.click(timeout=click_timeout_ms)
+                        cand.first.click(timeout=click_timeout_ms, no_wait_after=True)
                         break
                 except Exception:
                     continue
@@ -1179,7 +1181,7 @@ class ServicerPortalClient:
             btn = page.locator(self.selectors.terms_of_use_accept_selector).first
             if not btn.is_visible():
                 return False
-            btn.click(timeout=5_000)
+            btn.click(timeout=5_000, no_wait_after=True)
         except Exception:
             return False
         try:
@@ -1351,7 +1353,7 @@ class ServicerPortalClient:
             try:
                 btn = scope.get_by_role("button", name=re.compile(re.escape(t), re.I))
                 if btn.count() > 0:
-                    btn.first.click(timeout=timeout_ms)
+                    btn.first.click(timeout=timeout_ms, no_wait_after=timeout_ms is not None)
                     return
             except Exception:
                 pass
@@ -1359,7 +1361,7 @@ class ServicerPortalClient:
             try:
                 link = scope.get_by_role("link", name=re.compile(re.escape(t), re.I))
                 if link.count() > 0:
-                    link.first.click(timeout=timeout_ms)
+                    link.first.click(timeout=timeout_ms, no_wait_after=timeout_ms is not None)
                     return
             except Exception:
                 pass
