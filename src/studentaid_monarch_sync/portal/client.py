@@ -1097,8 +1097,11 @@ class ServicerPortalClient:
         The portal may show a landing page with a "Sign in" button/link, or may render the form inside an iframe.
         This tries to get us to the actual login form and returns the frame containing it.
         """
+        # Fail fast: a healthy flow reaches the form in well under a minute; don't burn ~25 min on a changed site.
+        deadline = time.time() + 120
+        click_timeout_ms = 5_000
         # Try a few times: click sign-in entry, then re-check for form.
-        for _ in range(8):
+        for i in range(8):
             # If the app finishes routing to an authenticated dashboard while we're hunting for the login form,
             # bail out and let the caller treat this as "already logged in".
             if self._looks_logged_in(page):
@@ -1108,8 +1111,16 @@ class ServicerPortalClient:
             if frame:
                 return frame
 
+            # Checked after the form lookups so a form that is already visible is never skipped by the deadline.
+            if time.time() > deadline:
+                break
+
             # Ensure consent UI isn't intercepting clicks.
             self._dismiss_cookie_banner(page, timeout_ms=3_000)
+
+            # CRI Terms of Use dialog (not aria-modal, so the generic overlay dismisser misses it).
+            if self._accept_terms_of_use(page):
+                self._save_debug(page, debug_dir=debug_dir, name_prefix=f"login_entry_{i}_after_terms_of_use")
 
             # Clear any modal/dialog overlay whose backdrop would swallow the "Log In" click
             # (servicers pop announcement banners here; e.g. EdFinancial ~July 2026).
@@ -1117,6 +1128,7 @@ class ServicerPortalClient:
 
             # Some portals gate the login form behind a federal usage disclaimer ("Accept / Decline").
             # Example: Aidvantage renders the inputs in HTML but hidden until clicking `button#Accept`.
+            # CRI serves it on /account/agreements (button#accept-disclaimer) after clicking Log In.
             try:
                 looks_like_disclaimer = (
                     page.get_by_text("Please Read Before Continuing", exact=False).count() > 0
@@ -1124,9 +1136,10 @@ class ServicerPortalClient:
                 )
                 accept = page.locator(self.selectors.federal_disclaimer_accept_selector)
                 if looks_like_disclaimer and accept.count() > 0 and accept.first.is_visible():
-                    accept.first.click()
+                    accept.first.click(timeout=click_timeout_ms, no_wait_after=True)
                     self._wait_for_settle(page, timeout_ms=20_000)
                     self._step(page, debug_dir=debug_dir, name="after_accept_disclaimer")
+                    self._save_debug(page, debug_dir=debug_dir, name_prefix=f"login_entry_{i}_after_disclaimer")
                     continue
             except Exception:
                 pass
@@ -1135,26 +1148,47 @@ class ServicerPortalClient:
             if self._maybe_complete_login_choice(page):
                 self._wait_for_settle(page, timeout_ms=20_000)
                 self._step(page, debug_dir=debug_dir, name="after_login_choice")
+                self._save_debug(page, debug_dir=debug_dir, name_prefix=f"login_entry_{i}_after_login_choice")
                 continue
 
             # Try clicking a "Sign in / Log in" entry point if present.
-            self._click_first_by_texts(page, self.selectors.sign_in_entry_texts, ignore_missing=True)
+            self._click_first_by_texts(
+                page, self.selectors.sign_in_entry_texts, ignore_missing=True, timeout_ms=click_timeout_ms
+            )
 
             # Fallback: some entry points aren't exposed as semantic buttons/links.
             for t in self.selectors.sign_in_entry_texts:
                 try:
                     cand = page.get_by_text(t, exact=False)
                     if cand.count() > 0:
-                        cand.first.click()
+                        cand.first.click(timeout=click_timeout_ms, no_wait_after=True)
                         break
                 except Exception:
                     continue
 
             self._wait_for_settle(page)
             self._step(page, debug_dir=debug_dir, name="after_click_signin_entry")
+            self._save_debug(page, debug_dir=debug_dir, name_prefix=f"login_entry_{i}_after_signin_click")
 
         self._save_debug(page, debug_dir=debug_dir, name_prefix="login_form_not_found")
         raise LoginFormNotFoundError("Could not find login form (username field) on page")
+
+    def _accept_terms_of_use(self, page: Page) -> bool:
+        """
+        Accept the CRI "Before You Can Continue" Terms of Use dialog if shown. Returns True if clicked.
+        """
+        try:
+            btn = page.locator(self.selectors.terms_of_use_accept_selector).first
+            if not btn.is_visible():
+                return False
+            btn.click(timeout=5_000, no_wait_after=True)
+        except Exception:
+            return False
+        try:
+            btn.wait_for(state="hidden", timeout=5_000)
+        except Exception:
+            pass
+        return True
 
     def _wait_for_auth_state_known(self, page: Page, *, debug_dir: str, timeout_ms: int = 25_000) -> None:
         """
@@ -1308,7 +1342,9 @@ class ServicerPortalClient:
                 continue
         return None
 
-    def _click_first_by_texts(self, scope, texts: tuple[str, ...], *, ignore_missing: bool = False) -> None:
+    def _click_first_by_texts(
+        self, scope, texts: tuple[str, ...], *, ignore_missing: bool = False, timeout_ms: Optional[int] = None
+    ) -> None:
         """
         Click the first matching button/link by accessible name. `scope` can be Page or Frame.
         """
@@ -1317,7 +1353,7 @@ class ServicerPortalClient:
             try:
                 btn = scope.get_by_role("button", name=re.compile(re.escape(t), re.I))
                 if btn.count() > 0:
-                    btn.first.click()
+                    btn.first.click(timeout=timeout_ms, no_wait_after=timeout_ms is not None)
                     return
             except Exception:
                 pass
@@ -1325,7 +1361,7 @@ class ServicerPortalClient:
             try:
                 link = scope.get_by_role("link", name=re.compile(re.escape(t), re.I))
                 if link.count() > 0:
-                    link.first.click()
+                    link.first.click(timeout=timeout_ms, no_wait_after=timeout_ms is not None)
                     return
             except Exception:
                 pass
