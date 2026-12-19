@@ -379,6 +379,23 @@ See **Quick start → Runtime A: Docker (recommended)** for the Unraid schedulin
 - `monarch.duplicate_guard_use_reference` / `MONARCH_DUPLICATE_GUARD_USE_REFERENCE` (optional): when the portal provides a payment confirmation/reference, use it as a Monarch search term during duplicate detection to reduce false positives for same-day identical payments.
 - `monarch.duplicate_guard_loose_match` / `MONARCH_DUPLICATE_GUARD_LOOSE_MATCH` (optional, default off): the duplicate guard is **strict** by default (matches on **date + amount + merchant**). Enable this only if you intentionally rename payment merchants in Monarch — in loose mode the guard still tries a strict match first and falls back to **date + amount** (ignoring merchant) only if strict misses. A loose fallback is clearly logged whenever it skips creating a transaction.
 
+<a id="monarch-oauth"></a>
+### Monarch login that renews itself (OAuth, recommended)
+Browser-cookie sessions expire after roughly 30-50 days no matter how often they are used, and renewing one means copying a cookie out of DevTools. Monarch's official MCP endpoint uses standard OAuth 2.1 (PKCE) with refresh tokens instead, so the unattended job renews its own login on every run.
+
+One-time setup (works with Sign in with Apple/Google, no password needed):
+
+```powershell
+.\scripts\refresh_monarch_oauth_nas.ps1
+```
+
+It opens Monarch's consent screen in your browser, then installs `data/monarch_oauth.json` on the NAS. From then on, if that file exists the sync uses it instead of cookies/sessions. Details worth knowing:
+
+- Access tokens last 1 hour; each refresh **rotates** the refresh token and the new one is written to `data/monarch_oauth.json` atomically before anything else happens. Keep exactly one live copy of that file (the NAS `data/` folder).
+- Monarch does not publish the refresh-token lifetime. The file records `created_at`, `last_refresh_at` and `refresh_count` and each run logs the grant age, so you can see how it behaves.
+- If Monarch ever rejects the grant, the run fails with a message telling you to rerun the script above. `scripts/unraid_user_script.sh` turns that into an Unraid notification instead of a silent gap.
+- Remove `data/monarch_oauth.json` to fall back to the cookie/session auth below.
+
 <a id="monarch-cookie-string"></a>
 ### Getting `MONARCH_COOKIE_STRING` (browser-cookie auth)
 This is the most reliable way to bootstrap Monarch auth now.

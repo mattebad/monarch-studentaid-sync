@@ -38,6 +38,11 @@ logger = logging.getLogger("studentaid_monarch_sync")
 
 
 def _build_monarch_client(cfg) -> MonarchClient:
+    oauth_file = getattr(cfg.monarch, "oauth_file", "") or ""
+    if oauth_file and Path(oauth_file).is_file():
+        from .monarch.mcp_client import McpMonarchClient
+
+        return McpMonarchClient(oauth_file=oauth_file)  # type: ignore[return-value]
     return MonarchClient(
         email=cfg.monarch.email,
         password=cfg.monarch.password,
@@ -162,6 +167,19 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional output path for the mapping JSON (default: data/monarch_loan_accounts_{provider}.json)",
     )
+
+    bootstrap_oauth = sub.add_parser(
+        "bootstrap-monarch-oauth",
+        help="One-time: approve Monarch's OAuth consent screen in your browser and save a self-renewing login.",
+    )
+    bootstrap_oauth.add_argument(
+        "--out",
+        default="",
+        help="Path to save the OAuth grant (default: MONARCH_OAUTH_FILE or data/monarch_oauth.json)",
+    )
+    bootstrap_oauth.add_argument("--port", type=int, default=8765, help="Local loopback port for the OAuth callback (default: 8765)")
+    bootstrap_oauth.add_argument("--new-client", action="store_true", help="Register a fresh OAuth client instead of reusing the saved one")
+    bootstrap_oauth.add_argument("--no-browser", action="store_true", help="Print the consent URL instead of opening a browser")
 
     bootstrap = sub.add_parser(
         "bootstrap-monarch-auth",
@@ -445,6 +463,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
 
+    if args.cmd == "bootstrap-monarch-oauth":
+        from .monarch.oauth import bootstrap as _bootstrap_oauth
+
+        configure_logging(level=os.getenv("LOG_LEVEL", "INFO"))
+        out_path = args.out or os.getenv("MONARCH_OAUTH_FILE", "data/monarch_oauth.json")
+        _bootstrap_oauth(out_path, port=args.port, open_browser=not args.no_browser, new_client=args.new_client)
+        print(f"OK: saved Monarch OAuth grant: {out_path}")
+        print("Copy it to the sync's data/ folder (scripts/refresh_monarch_oauth_nas.ps1 does this for the NAS).")
+        return 0
+
     if args.cmd == "bootstrap-monarch-auth":
         configure_logging(level=os.getenv("LOG_LEVEL", "INFO"))
         out_path = args.out or os.getenv("MONARCH_SESSION_FILE", "data/monarch_session.pickle")
@@ -573,6 +601,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 def _require_monarch_auth(cfg) -> None:
     m = cfg.monarch
+    if Path(getattr(m, "oauth_file", "") or "").is_file():
+        return
     if getattr(m, "cookie_string", ""):
         return
     if getattr(m, "token", ""):
@@ -583,7 +613,7 @@ def _require_monarch_auth(cfg) -> None:
     if session_file.exists():
         return
     raise SystemExit(
-        "Missing Monarch auth. Use bootstrap-monarch-auth once, set MONARCH_COOKIE_STRING or split cookie vars "
+        "Missing Monarch auth. Run bootstrap-monarch-oauth once (preferred, self-renewing), or use bootstrap-monarch-auth, set MONARCH_COOKIE_STRING or split cookie vars "
         "(MONARCH_COOKIE_SESSION_ID + MONARCH_COOKIE_CSRFTOKEN), or use MONARCH_EMAIL + MONARCH_PASSWORD. "
         "An existing data/monarch_session.pickle also works."
     )
@@ -615,6 +645,10 @@ async def _preflight_monarch(cfg, *, check_mappings: bool = True) -> None:
 
         logger.info("Monarch preflight OK (accounts=%d, transfer_category=%r)", len(accounts), cfg.monarch.transfer_category_name)
     except Exception as e:
+        from .monarch.oauth import MonarchAuthError
+
+        if isinstance(e, MonarchAuthError):
+            raise RuntimeError(f"Monarch preflight failed: {e}") from e
         raise RuntimeError(
             "Monarch preflight failed. This often means your MONARCH_COOKIE_STRING is invalid/expired, "
             "or split cookie vars are wrong, or data/monarch_session.pickle is stale, or your loan account mappings are missing/wrong. "
