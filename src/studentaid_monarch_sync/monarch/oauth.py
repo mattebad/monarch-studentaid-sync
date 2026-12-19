@@ -56,6 +56,12 @@ class MonarchAuthError(RuntimeError):
     """The saved OAuth grant is missing or was rejected. A human must run `bootstrap-monarch-oauth` again."""
 
 
+# OAuth error codes that mean "this grant is dead; a human must re-authorize".
+_GRANT_REJECTED_CODES = {"invalid_grant", "invalid_client", "unauthorized_client", "invalid_token"}
+# Codes that mean "try again later" even though they arrive as a 4xx.
+_TRANSIENT_CODES = {"temporarily_unavailable", "server_error"}
+
+
 class MonarchTransientAuthError(RuntimeError):
     """Token endpoint was unreachable or returned a server error. The saved grant is untouched; retrying is safe."""
 
@@ -78,21 +84,52 @@ class OAuthStore:
         self._http = http or requests
         self._now = now
         self._thread_lock = threading.Lock()
+        # Newest record we obtained in this process. Used only if persisting it to disk failed, so the current run can
+        # still finish with the rotated token instead of discarding it.
+        self._mem: Optional[Dict[str, Any]] = None
+
+    @property
+    def _pending_path(self) -> Path:
+        return Path(str(self.path) + ".pending")
 
     # ---- persistence -------------------------------------------------------------------------------------------
 
     def exists(self) -> bool:
         return self.path.is_file()
 
-    def load(self) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _read_json(path: Path) -> Optional[Dict[str, Any]]:
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except FileNotFoundError:
             return None
         except (OSError, ValueError) as e:
-            raise MonarchAuthError(f"Monarch OAuth file {self.path} is unreadable ({e}). Re-run bootstrap-monarch-oauth.") from e
+            raise MonarchAuthError(f"Monarch OAuth file {path} is unreadable ({e}). Re-run bootstrap-monarch-oauth.") from e
         return data if isinstance(data, dict) else None
+
+    def load(self) -> Optional[Dict[str, Any]]:
+        data = self._read_json(self.path)
+
+        # A `.pending` sidecar exists only when saving the main file failed right after Monarch rotated the refresh
+        # token, so it is newer than the main file by construction. Adopt it and try to promote it.
+        try:
+            pending = self._read_json(self._pending_path)
+        except MonarchAuthError:
+            pending = None
+        if pending and pending.get("refresh_token"):
+            data = pending
+            try:
+                self.save(pending)
+                self._pending_path.unlink()
+                logger.warning("Recovered Monarch OAuth grant from %s", self._pending_path.name)
+            except OSError:
+                logger.debug("Could not promote pending Monarch OAuth grant yet", exc_info=True)
+
+        mem = self._mem
+        if mem and (not data or float(mem.get("last_refresh_at") or 0) > float(data.get("last_refresh_at") or 0)):
+            data = mem
+        return data
 
     def save(self, data: Dict[str, Any]) -> None:
         """Atomic replace so a crash can never leave a half-written (and therefore lost) refresh token."""
@@ -107,7 +144,8 @@ class OAuthStore:
                 os.chmod(tmp, 0o600)
             except OSError:
                 pass
-            os.replace(tmp, self.path)
+            self._replace_with_retry(tmp, self.path)
+            self._fsync_dir(self.path.parent)
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -115,11 +153,39 @@ class OAuthStore:
                 pass
             raise
 
+    @staticmethod
+    def _replace_with_retry(src: str | os.PathLike[str], dst: Path, attempts: int = 5) -> None:
+        # On Windows os.replace raises PermissionError while another handle has the target open (e.g. a concurrent read).
+        for i in range(attempts):
+            try:
+                os.replace(src, dst)
+                return
+            except PermissionError:
+                if i == attempts - 1:
+                    raise
+                time.sleep(0.2 * (i + 1))
+
+    @staticmethod
+    def _fsync_dir(directory: Path) -> None:
+        """Make the rename itself durable (POSIX). A power cut right after a refresh must not resurrect the old file."""
+        if os.name != "posix":
+            return
+        try:
+            fd = os.open(str(directory), os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
     @contextmanager
     def _lock(self, *, timeout_s: float = 60.0, stale_s: float = 180.0) -> Iterator[None]:
         lock_path = Path(str(self.path) + ".lock")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        deadline = self._now() + timeout_s
+        deadline = time.monotonic() + timeout_s
         with self._thread_lock:
             while True:
                 try:
@@ -133,7 +199,7 @@ class OAuthStore:
                             continue
                     except OSError:
                         pass
-                    if self._now() > deadline:
+                    if time.monotonic() > deadline:
                         raise MonarchTransientAuthError(f"Timed out waiting for token lock {lock_path}")
                     time.sleep(0.2)
             try:
@@ -199,29 +265,60 @@ class OAuthStore:
         except requests.RequestException as e:
             raise MonarchTransientAuthError(f"Monarch token endpoint unreachable: {e}") from e
 
-        if resp.status_code >= 500 or resp.status_code == 429:
-            raise MonarchTransientAuthError(f"Monarch token endpoint returned HTTP {resp.status_code}")
-        if resp.status_code >= 400:
+        status = resp.status_code
+        if status >= 400:
+            code = _error_code(resp)
             detail = _safe_error(resp)
-            raise MonarchAuthError(
-                f"Monarch rejected the saved OAuth refresh token (HTTP {resp.status_code}: {detail}). "
-                "The grant expired or was revoked; run `bootstrap-monarch-oauth` again."
-            )
+            # Only an explicit "this grant is no good" answer should tell a human to re-authorize. WAF/edge blocks (403),
+            # timeouts, rate limits and 5xx say nothing about the grant, so they are retryable and leave the file alone.
+            if status in (400, 401) and code not in _TRANSIENT_CODES:
+                if code in _GRANT_REJECTED_CODES or not code:
+                    raise MonarchAuthError(
+                        f"Monarch rejected the saved OAuth refresh token (HTTP {status}: {detail}). "
+                        "The grant expired or was revoked; run `bootstrap-monarch-oauth` again."
+                    )
+            raise MonarchTransientAuthError(f"Monarch token endpoint returned HTTP {status} ({detail})")
 
-        tok = resp.json()
+        try:
+            tok = resp.json()
+            access = tok["access_token"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise MonarchTransientAuthError("Monarch token endpoint returned an unexpected response") from e
         now = self._now()
         new = dict(data)
-        new["access_token"] = tok["access_token"]
+        new["access_token"] = access
         # Rotation: persist the NEW refresh token. Keep the old only if the server did not send one.
         new["refresh_token"] = tok.get("refresh_token") or data["refresh_token"]
         new["expires_at"] = now + float(tok.get("expires_in") or 3600)
         new["last_refresh_at"] = now
         new["refresh_count"] = int(data.get("refresh_count") or 0) + 1
         new["scope"] = tok.get("scope", data.get("scope", SCOPE))
-        # Write to disk BEFORE returning the access token to the caller.
-        self.save(new)
+        # Monarch has now invalidated the old refresh token, so `new` is the only copy of the grant that works.
+        # Persist it BEFORE returning the access token to the caller, and never let a failed write discard it.
+        self._mem = new
+        try:
+            self.save(new)
+        except Exception:
+            logger.critical(
+                "Could not save the rotated Monarch OAuth refresh token to %s. Trying a sidecar copy; "
+                "if that also fails the grant is lost after this run and bootstrap-monarch-oauth must be rerun.",
+                self.path,
+                exc_info=True,
+            )
+            try:
+                self._write_pending(new)
+            except Exception:
+                logger.critical("Could not write %s either; the new refresh token exists only in memory.", self._pending_path, exc_info=True)
         logger.info("Monarch OAuth access token refreshed (refresh_count=%d)", new["refresh_count"])
         return new
+
+    def _write_pending(self, data: Dict[str, Any]) -> None:
+        fd, tmp = tempfile.mkstemp(prefix=self.path.name + ".", suffix=".tmp", dir=str(self.path.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self._pending_path)
 
     def revoke(self) -> None:
         data = self.load()
@@ -236,6 +333,13 @@ class OAuthStore:
             )
         except requests.RequestException:
             logger.debug("Monarch OAuth revoke failed", exc_info=True)
+
+
+def _error_code(resp: Any) -> str:
+    try:
+        return str((resp.json() or {}).get("error") or "").strip().lower()
+    except Exception:
+        return ""
 
 
 def _safe_error(resp: Any) -> str:

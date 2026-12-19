@@ -26,7 +26,6 @@ from .client import _cents_to_dollars, _dollars_to_cents, _txn_merchant_name
 from .oauth import (
     RESOURCE_URL,
     USER_AGENT,
-    MonarchAuthError,
     MonarchTransientAuthError,
     OAuthStore,
 )
@@ -35,7 +34,9 @@ logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2025-06-18"
 TOOL_INTENT = "debt_management"
-_LIABILITY_TYPES = {"student", "loan", "loans", "mortgage", "credit card", "credit cards", "line of credit"}
+# Matched as substrings of the (lower-cased) account type/subtype label, so "Student", "Student Loans", "loan",
+# "Credit Card", "Mortgage" ... all count. Unknown labels are resolved through GetAccountDetails when the balance is 0.
+_LIABILITY_TOKENS = ("student", "loan", "mortgage", "credit", "debt")
 _MAX_PAGE = 100
 _MAX_PAGE_WITH_DETAILS = 20
 
@@ -143,9 +144,12 @@ class McpTransport:
     def _post(self, payload: Dict[str, Any], *, with_session: bool = True) -> Any:
         """POST once, transparently handling an expired access token (401) and an unknown session (404)."""
         force_refresh = False
+        did_refresh = False
         reinitialized = False
         for _ in range(4):
             token = self._store.get_access_token(force_refresh=force_refresh)
+            if force_refresh:
+                did_refresh, force_refresh = True, False
             try:
                 resp = self._http.post(
                     self._url, json=payload, headers=self._headers(token, with_session=with_session), timeout=60
@@ -153,11 +157,13 @@ class McpTransport:
             except requests.RequestException as e:
                 raise McpTransientError(f"Monarch MCP request failed: {e}") from e
 
-            if resp.status_code == 401 and not force_refresh:
-                force_refresh = True  # the request was rejected before processing; safe to retry with a new token
-                continue
             if resp.status_code == 401:
-                raise MonarchAuthError("Monarch MCP rejected a freshly refreshed token (HTTP 401). Re-run bootstrap-monarch-oauth.")
+                if not did_refresh:
+                    force_refresh = True  # rejected before processing; safe to retry with a new token
+                    continue
+                # A just-refreshed token being rejected does not prove the grant is dead (e.g. propagation delay), so
+                # do not tell the user to re-authorize; let the caller's retry/backoff handle it.
+                raise McpTransientError("Monarch MCP rejected a freshly refreshed access token (HTTP 401)")
             if resp.status_code == 404 and with_session and self._session_id and not reinitialized:
                 self._ready = False
                 self._session_id = None
@@ -249,7 +255,24 @@ class McpTransport:
 
 
 def _is_liability_type(type_name: object) -> bool:
-    return str(type_name or "").strip().lower() in _LIABILITY_TYPES
+    label = str(type_name or "").strip().lower()
+    return any(tok in label for tok in _LIABILITY_TOKENS)
+
+
+def _parse_amount(value: Any) -> float:
+    """MCP amounts are numbers today; tolerate formatted strings such as "$31.20", "-$1,234.50" or "($5.00)"."""
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    s = str(value).strip()
+    neg = s.startswith("(") and s.endswith(")")
+    s = s.strip("()").replace("$", "").replace(",", "").replace(" ", "")
+    try:
+        n = float(s)
+    except ValueError as e:
+        raise McpToolError(f"Unparseable Monarch amount: {value!r}") from e
+    return -abs(n) if neg else n
 
 
 class McpMonarchClient:
@@ -292,10 +315,15 @@ class McpMonarchClient:
     def _normalize_account(a: Dict[str, Any]) -> Dict[str, Any]:
         out = dict(a)
         balance = float(a.get("balance") or 0)
+        raw_type = a.get("type")
+        label = str(raw_type.get("name") or "") if isinstance(raw_type, dict) else str(raw_type or "")
         out["displayName"] = a.get("name") or ""
         out["isManual"] = bool(a.get("is_manual"))
         out["currentBalance"] = balance
-        out["displayBalance"] = abs(balance) if _is_liability_type(a.get("type")) else balance
+        out["typeName"] = label
+        # The legacy GraphQL client exposed `type` as {"name": ...}; cli.py (list-monarch-accounts) relies on that shape.
+        out["type"] = {"name": label, "display": label}
+        out["displayBalance"] = abs(balance) if _is_liability_type(label) else balance
         return out
 
     async def list_accounts(self) -> List[Dict[str, Any]]:
@@ -329,9 +357,15 @@ class McpMonarchClient:
     async def _account_is_liability(self, account_id: str) -> bool:
         for a in await self.list_accounts():
             if str(a.get("id")) == str(account_id):
-                return _is_liability_type(a.get("type")) or float(a.get("currentBalance") or 0) < 0
-        details = await self._call("GetAccountDetails", {"account_id": str(account_id)})
-        return _is_liability_type((details or {}).get("type")) or float(str((details or {}).get("current_balance") or 0)) < 0
+                balance = float(a.get("currentBalance") or 0)
+                if _is_liability_type(a.get("typeName")) or balance < 0:
+                    return True
+                if balance != 0:
+                    return False  # positive balance on an unfamiliar type: an asset
+                break  # balance 0: the sign tells us nothing, so ask for the account's real type
+        details = await self._call("GetAccountDetails", {"account_id": str(account_id)}) or {}
+        label = f"{details.get('type') or ''} {details.get('subtype') or ''}"
+        return _is_liability_type(label) or float(str(details.get("current_balance") or 0)) < 0
 
     async def _current_balance(self, account_id: str) -> float:
         details = await self._call("GetAccountDetails", {"account_id": str(account_id)})
@@ -356,7 +390,11 @@ class McpMonarchClient:
         # Verify: a silent no-op here would make the sync "succeed" with stale balances.
         got = await self._current_balance(account_id)
         if abs(got - signed_balance) > 0.005:
-            raise RuntimeError(f"Monarch balance write did not apply for account {account_id}: wanted {signed_balance}, found {got}")
+            raise RuntimeError(
+                f"Monarch balance write did not apply for account {account_id}: wrote {signed_balance} dated "
+                f"{date.today().isoformat()} (container clock; set TZ in the environment if this is not your local date) "
+                f"but the account reads {got}"
+            )
 
     async def create_student_loan_manual_account(
         self, *, account_name: str, include_in_net_worth: bool = True, starting_balance_cents: int = 0
@@ -421,8 +459,12 @@ class McpMonarchClient:
     def _normalize_transaction(t: Dict[str, Any]) -> Dict[str, Any]:
         out = dict(t)
         merchant = t.get("merchant")
-        if isinstance(merchant, str) or merchant is None:
-            out["merchant"] = {"name": merchant or "", "id": t.get("merchant_id")}
+        if isinstance(merchant, dict):
+            name, mid = merchant.get("name") or "", merchant.get("id") or t.get("merchant_id")
+        else:
+            name, mid = merchant or t.get("merchant_name") or "", t.get("merchant_id")
+        out["merchant"] = {"name": str(name), "id": mid}
+        out["amount"] = _parse_amount(t.get("amount"))
         out.setdefault("plaidName", t.get("cleansed_description") or "")
         return out
 
@@ -470,8 +512,8 @@ class McpMonarchClient:
                         continue
                 out.append(n)
             nxt = (resp or {}).get("next_offset")
-            if len(txns) < page or nxt is None:
-                break
+            if len(txns) < page or nxt is None or int(nxt) <= cur:
+                break  # last page, or a server that fails to advance (never loop forever)
             cur = int(nxt)
 
         out = out[: int(limit)]

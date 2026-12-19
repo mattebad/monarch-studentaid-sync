@@ -23,6 +23,7 @@ if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set.' }
 $tmpDir = Join-Path $env:LOCALAPPDATA ("MonarchLoanSync\oauth-" + [guid]::NewGuid().ToString('N'))
 [void][System.IO.Directory]::CreateDirectory($tmpDir)
 $tmpFile = Join-Path $tmpDir 'monarch_oauth.json'
+$installed = $false
 
 try {
     $env:PYTHONPATH = Join-Path $repoRoot 'src'
@@ -39,9 +40,17 @@ try {
     & ssh -o BatchMode=yes $SshAlias $install
     if ($LASTEXITCODE -ne 0) { throw 'Installing the grant on the NAS failed.' }
 
+    $installed = $true
     Write-Host 'Monarch OAuth grant installed on the NAS. The next scheduled run will use it and keep it renewed.'
     Write-Host 'This PC no longer holds a usable copy: the NAS now owns the refresh chain.'
 }
 finally {
-    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($installed -or -not (Test-Path -LiteralPath $tmpFile)) {
+        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    else {
+        # The grant was approved but not installed. Keep it so you do not have to re-consent; copy it to
+        # <repo>/data/monarch_oauth.json on the NAS (chmod 600), then delete this folder.
+        Write-Warning "Install did not finish. The new grant is kept at: $tmpFile"
+    }
 }
