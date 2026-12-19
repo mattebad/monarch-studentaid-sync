@@ -153,6 +153,7 @@ def _default_config_from_env() -> dict:
             "transfer_category_name": os.getenv("MONARCH_TRANSFER_CATEGORY_NAME", "Transfer"),
             "payment_merchant_name": os.getenv("MONARCH_PAYMENT_MERCHANT_NAME", "Student Loan Payment"),
             "session_file": os.getenv("MONARCH_SESSION_FILE", "data/monarch_session.pickle"),
+            "oauth_file": os.getenv("MONARCH_OAUTH_FILE", "data/monarch_oauth.json"),
             "loan_account_name_template": os.getenv("MONARCH_LOAN_ACCOUNT_NAME_TEMPLATE", "{provider}-{group}"),
             "auto_create_loan_accounts": _env_bool("MONARCH_AUTO_CREATE_LOAN_ACCOUNTS", default=False),
             # Optional: refine the Monarch-side duplicate guard by using the portal's payment reference
@@ -258,6 +259,10 @@ class MonarchConfig(BaseModel):
     transfer_category_name: str = "Transfer"
     payment_merchant_name: str = "Student Loan Payment"
     session_file: str = "data/monarch_session.pickle"
+
+    # Preferred auth: Monarch's official OAuth (self-renewing refresh token). If this file exists it is used instead of
+    # the cookie/session paths above. Create it with `bootstrap-monarch-oauth`.
+    oauth_file: str = "data/monarch_oauth.json"
 
     # Loan-group account setup / naming (used for auto-mapping + optional auto-creation).
     # Placeholders: {provider}, {provider_upper}, {provider_display}, {group}
